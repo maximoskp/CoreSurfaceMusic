@@ -3,42 +3,25 @@ import os
 from utils.lakhParser import process_lakh_midicaps_row
 from pathlib import Path
 
-def prepare_piece(
-    sample_row,
-    tokenizer,
-    piece_id,
-):
+
+def prepare_piece(sample_row, tokenizer, piece_id):
     processed = process_lakh_midicaps_row(
         sample_row,
         tokenizer,
         beat_res=12,
     )
 
-    # Adapt these two fields if the actual return structure differs.
     caption = processed["caption"]
     raw_bars = processed["bars"]
-
-    surface_id = tokenizer.vocab["Surface"]
 
     bars = []
 
     for bar_index, bar_ids in enumerate(raw_bars):
-
-        try:
-            surface_index = bar_ids.index(surface_id)
-        except ValueError:
-            raise ValueError(
-                f"Piece {piece_id}, bar {bar_index}: "
-                "missing Surface marker"
-            )
-        
         encoded = tokenizer.encode_bar(bar_ids)
 
         bars.append({
             "bar_index": bar_index,
-            "full_ids": encoded['full_ids'],
-            "core_ids": encoded['core_ids'],
-            "surface_ids": encoded['surface_ids'],
+            **encoded,
         })
 
     return {

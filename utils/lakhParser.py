@@ -3,11 +3,7 @@ from bisect import bisect_right
 import mir_eval.chord
 import symusic
 from utils.tokenizer import REMIPlusTokenizer
-
-# 1. Normalize raw MidiCaps chord labels into a clean vocabulary
-ROOTS = ["C", "C#", "Db", "D", "D#", "Eb", "E", "F", "F#", "Gb", "G", "G#", "Ab", "A", "A#", "Bb", "B"]
-# Chord qualities registered in symbol mode; aug7 maps to mir_eval's aug(b7) form.
-QUALITIES = ["maj", "min", "aug", "dim", "sus4", "sus2", "7", "maj7", "min7", "minmaj7", "maj6", "min6", "dim7", "hdim7", "aug7", "maj9", "min9", "9", "min11", "11", "maj13", "min13", "13", "1", "5"]
+from utils.tokenizer import ROOTS, QUALITIES
 
 def normalize_chord(raw_chord: str, use_chord_symbols: bool = True) -> str | list[str]:
     """Normalize a chord as a symbol or as root and pitch-class tokens."""
