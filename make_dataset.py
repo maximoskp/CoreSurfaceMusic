@@ -2,8 +2,8 @@ from utils.dataUtils import make_splits_generator
 from utils.tokenizer import make_tokenizer
 from datasets import load_dataset
 
-dataset_to_make = 'selection'
-# dataset_to_make = 'pool'
+# dataset_to_make = 'selection'
+dataset_to_make = 'pool'
 
 print('loading lakh midicaps data')
 dset = load_dataset("korigamik/lakh-midicaps-dedup", dataset_to_make, split="train")
