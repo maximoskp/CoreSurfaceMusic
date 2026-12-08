@@ -1,7 +1,8 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
-from transformers import AutoModel
+from transformers import AutoTokenizer, AutoModel
 
 
 class CLaMP3TextEncoder(nn.Module):
@@ -170,3 +171,67 @@ caption_condition = caption_conditioning(
 # Shape: (B, 256)
 
 '''
+
+class E5TextEncoder:
+
+    def __init__(
+        self,
+        model_name="intfloat/multilingual-e5-small",
+        device=None,
+    ):
+        self.device = device or 'cpu'
+
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+        self.model = AutoModel.from_pretrained(model_name)
+
+        self.model.to(self.device)
+        self.model.eval()
+
+        self.embedding_dim = 384
+    # end init
+
+    @torch.inference_mode()
+    def encode(self, texts):
+
+        texts = ["query: " + text for text in texts]
+
+        batch = self.tokenizer(
+            texts,
+            padding=True,
+            truncation=True,
+            max_length=512,
+            return_tensors="pt",
+        ).to(self.device)
+
+        output = self.model(**batch)
+
+        hidden = output.last_hidden_state
+        mask = batch["attention_mask"].unsqueeze(-1)
+
+        embeddings = (
+            (hidden * mask).sum(dim=1)
+            / mask.sum(dim=1).clamp(min=1)
+        )
+
+        return F.normalize(embeddings, p=2, dim=-1)
+    # end encode
+# end E5TextEncoder
+
+
+class TextProjection(nn.Module):
+
+    def __init__(self, input_dim=384, output_dim=512, device=None):
+        super().__init__()
+
+        self.device = device or 'cpu'
+
+        self.projection = nn.Sequential(
+            nn.Linear(input_dim, output_dim, device=self.device),
+            nn.LayerNorm(output_dim, device=self.device)
+        )
+    # end init
+
+    def forward(self, embeddings):
+        return self.projection(embeddings)
+    # end forward
+# end TextProjection

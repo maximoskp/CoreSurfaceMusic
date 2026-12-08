@@ -20,20 +20,19 @@ Stage 1.2 (surface reconstruction conditioned on core)
 * Surface decoder is trained only on selected target bars.
 * Core encoder and core decoder are frozen.
 
-Caption embeddings are precomputed and stored as a torch file. Supported
-formats are documented in --help and load_caption_embeddings().
+Caption embeddings are precomputed and stored in each dataset row as a
+one-dimensional vector. The collator batches them before training.
 
 Example:
   python train_coresurf.py \
       --dataset-path ./encoded_dataset \
-      --caption-embeddings ./caption_embeddings.pt \
       --output-dir ./runs/coresurf_v1 \
       --stage1-epochs 30 --stage2-epochs 30 --batch-size 8
 
 The dataset path must be a Hugging Face DatasetDict saved with save_to_disk()
 and contain train, validation, and test splits. Each piece must contain
-piece_id, caption, num_bars, and bars, with each bar already processed by
-REMIPlusTokenizer.encode_bar().
+piece_id, caption, caption_embedding, num_bars, and bars, with each bar
+already processed by REMIPlusTokenizer.encode_bar().
 """
 
 from __future__ import annotations
@@ -47,7 +46,7 @@ import random
 import shutil
 import time
 from pathlib import Path
-from typing import Dict, Iterable, Optional, Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 import torch
@@ -59,6 +58,7 @@ from datasets import load_from_disk
 from tokenizer import build_remi_plus_tokenizer
 from datasetUtils import make_coresurf_dataloaders
 from coresurf_models import build_coresurf_model
+from models.text_models import TextProjection
 
 
 # ---------------------------------------------------------------------------
@@ -96,84 +96,15 @@ def move_batch_to_device(batch: dict, device: torch.device) -> dict:
     return moved
 
 
-# ---------------------------------------------------------------------------
-# Cached caption embeddings
-# ---------------------------------------------------------------------------
-
-
-def load_caption_embeddings(path: str) -> Tuple[Dict[str, torch.Tensor], int]:
-    """Load a piece_id -> embedding mapping.
-
-    Accepted torch-save formats:
-      1. {piece_id: tensor[D], ...}
-      2. {"embeddings": {piece_id: tensor[D], ...}}
-      3. {"piece_ids": [...], "embeddings": tensor[N,D]}
-
-    The resulting embeddings are detached CPU float32 tensors. The embedding
-    dimension is inferred from the first item.
-    """
-    payload = torch.load(path, map_location="cpu", weights_only=False)
-
-    if isinstance(payload, dict) and "embeddings" in payload:
-        raw = payload["embeddings"]
-        if isinstance(raw, dict):
-            mapping = raw
-        elif isinstance(raw, torch.Tensor) and "piece_ids" in payload:
-            ids = payload["piece_ids"]
-            if len(ids) != raw.shape[0]:
-                raise ValueError("piece_ids and embeddings have different lengths")
-            mapping = dict(zip(ids, raw))
-        else:
-            raise ValueError("Unsupported 'embeddings' payload format")
-    elif isinstance(payload, dict):
-        mapping = payload
-    else:
-        raise ValueError("Caption embedding file must contain a dictionary")
-
-    result: Dict[str, torch.Tensor] = {}
-    for key, value in mapping.items():
-        if not torch.is_tensor(value):
-            value = torch.as_tensor(value)
-        value = value.detach().to(dtype=torch.float32, device="cpu").flatten()
-        result[str(key)] = value
-
-    if not result:
-        raise ValueError("No caption embeddings found")
-
-    dimensions = {int(v.numel()) for v in result.values()}
-    if len(dimensions) != 1:
-        raise ValueError(f"Caption embeddings have inconsistent dimensions: {dimensions}")
-
-    return result, dimensions.pop()
-
-
-class TextProjection(nn.Module):
-    """Project a frozen cached text embedding into CoreSurf's d_model space."""
-
-    def __init__(self, input_dim: int, output_dim: int = 512):
-        super().__init__()
-        self.projection = nn.Sequential(
-            nn.Linear(input_dim, output_dim),
-            nn.LayerNorm(output_dim),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.projection(x)
-
-
-def get_text_latents(batch: dict, embeddings: Dict[str, torch.Tensor], projection: nn.Module,
+def get_text_latents(batch: dict, projection: nn.Module,
                      device: torch.device) -> torch.Tensor:
-    vectors = []
-    for piece_id in batch["piece_ids"]:
-        key = str(piece_id)
-        if key not in embeddings:
-            raise KeyError(
-                f"No cached caption embedding for piece_id={piece_id!r}. "
-                "Check that the embedding file uses the dataset's piece_id values."
-            )
-        vectors.append(embeddings[key])
-    raw = torch.stack(vectors, dim=0).to(device, non_blocking=True)
-    return projection(raw)
+    embeddings = batch["caption_embeddings"]
+    if embeddings.ndim != 2:
+        raise ValueError(
+            "Expected caption_embeddings with shape [batch_size, embedding_dim], "
+            f"got {tuple(embeddings.shape)}"
+        )
+    return projection(embeddings.to(device, non_blocking=True))
 
 
 # ---------------------------------------------------------------------------
@@ -432,7 +363,7 @@ def count_supervised_tokens(labels: torch.Tensor) -> int:
 
 
 def run_epoch(model: nn.Module, text_projection: nn.Module,
-              loader: DataLoader, embeddings: Dict[str, torch.Tensor], tokenizer,
+              loader: DataLoader, tokenizer,
               device: torch.device, stage: str, mask_ratio: float,
               optimizer=None, scheduler=None, grad_clip: float = 1.0,
               amp: bool = False, seed: int = 0, epoch: int = 0,
@@ -476,12 +407,11 @@ def run_epoch(model: nn.Module, text_projection: nn.Module,
             skipped_batches += 1
             continue
 
-        text_latents = get_text_latents(batch, embeddings, text_projection, device)
-
         if training:
             optimizer.zero_grad(set_to_none=True)
 
         with torch.set_grad_enabled(training):
+            text_latents = get_text_latents(batch, text_projection, device)
             with torch.autocast(device_type=device.type, dtype=torch.float16,
                                 enabled=scaler_enabled):
                 output = model(
@@ -609,8 +539,6 @@ def write_jsonl(path: Path, record: dict) -> None:
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dataset-path", required=True, help="DatasetDict directory created by save_to_disk()")
-    parser.add_argument("--caption-embeddings", required=True,
-                        help="torch.save file mapping piece_id to caption embedding")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--resume", default=None, help="Checkpoint path to resume from")
 
@@ -675,6 +603,26 @@ def main():
     if missing_splits:
         raise ValueError(f"DatasetDict is missing required splits: {sorted(missing_splits)}")
 
+    for split in required_splits:
+        if "caption_embedding" not in dataset_dict[split].column_names:
+            raise ValueError(
+                f"Dataset split {split!r} is missing the 'caption_embedding' column"
+            )
+    if len(dataset_dict["train"]) == 0:
+        raise ValueError("The training split must contain at least one piece")
+
+    sample_embedding = torch.as_tensor(
+        dataset_dict["train"][0]["caption_embedding"],
+        dtype=torch.float32,
+    )
+    if sample_embedding.ndim != 1 or sample_embedding.numel() == 0:
+        raise ValueError(
+            "Each caption_embedding must be a non-empty one-dimensional vector; "
+            f"got shape {tuple(sample_embedding.shape)}"
+        )
+    text_dim = sample_embedding.numel()
+    print(f"Using cached caption embeddings from dataset | dimension: {text_dim}")
+
     loaders = make_coresurf_dataloaders(
         dataset_dict=dataset_dict,
         tokenizer=tokenizer,
@@ -685,10 +633,6 @@ def main():
         num_workers=args.num_workers,
         max_caption_length=args.max_caption_length,
     )
-
-    print("Loading cached caption embeddings...")
-    embeddings, text_dim = load_caption_embeddings(args.caption_embeddings)
-    print(f"  cached embeddings: {len(embeddings):,} | dimension: {text_dim}")
 
     model = build_coresurf_model(
         tokenizer,
@@ -705,14 +649,10 @@ def main():
         ff_dim=args.ff_dim,
         dropout=args.dropout,
     ).to(device)
-    text_projection = TextProjection(text_dim, args.d_model).to(device)
-
-    # Ensure tokenizers, model, and cached embeddings agree on the global
-    # piece IDs before starting expensive training.
-    first_piece_ids = set(str(x) for x in dataset_dict["train"]["piece_id"][:min(10, len(dataset_dict["train"]))])
-    missing_embeddings = first_piece_ids - set(embeddings)
-    if missing_embeddings:
-        raise KeyError(f"Caption embedding file is missing dataset piece IDs, e.g. {sorted(missing_embeddings)[:5]}")
+    text_projection = TextProjection(
+        input_dim=text_dim,
+        output_dim=args.d_model,
+    ).to(device)
 
     start_stage = "stage1"
     start_epoch = 0
@@ -782,14 +722,14 @@ def main():
             print(f"\n{stage} epoch {stage_epoch + 1}/{epochs} (global {global_epoch})")
 
             train_metrics = run_epoch(
-                model, text_projection, loaders["train"], embeddings, tokenizer,
+                model, text_projection, loaders["train"], tokenizer,
                 device, stage, args.mask_ratio, optimizer=optimizer,
                 scheduler=scheduler, grad_clip=args.grad_clip, amp=amp,
                 seed=args.seed + 17, epoch=stage_epoch,
                 log_interval=args.log_interval,
             )
             val_metrics = run_epoch(
-                model, text_projection, loaders["validation"], embeddings, tokenizer,
+                model, text_projection, loaders["validation"], tokenizer,
                 device, stage, args.mask_ratio, optimizer=None, scheduler=None,
                 grad_clip=args.grad_clip, amp=amp,
                 seed=args.seed + 1000003, epoch=stage_epoch,

@@ -1,8 +1,19 @@
 from datasets import Dataset, DatasetDict
 import os
+import torch
 from utils.lakhParser import process_lakh_midicaps_row
 from pathlib import Path
+from models.text_models import E5TextEncoder
 
+if torch.cuda.is_available():
+    if torch.cuda.device_count() > 2:
+        device = torch.device("cuda:2")
+    else:
+        device = torch.device("cuda")  # Defaults to cuda:0
+else:
+    device = torch.device("cpu")
+
+model_E5 = E5TextEncoder(device=device)
 
 def prepare_piece(sample_row, tokenizer, piece_id):
     processed = process_lakh_midicaps_row(
@@ -16,6 +27,8 @@ def prepare_piece(sample_row, tokenizer, piece_id):
 
     bars = []
 
+    caption_embedding = model_E5.encode([caption])[0].cpu().tolist()
+
     for bar_index, bar_ids in enumerate(raw_bars):
         encoded = tokenizer.encode_bar(bar_ids)
 
@@ -27,6 +40,7 @@ def prepare_piece(sample_row, tokenizer, piece_id):
     return {
         "piece_id": str(piece_id),
         "caption": caption,
+        "caption_embedding": caption_embedding,
         "num_bars": len(bars),
         "bars": bars,
     }

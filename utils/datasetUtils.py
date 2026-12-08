@@ -54,7 +54,7 @@ class CoreSurfSequenceDataset(Dataset):
         self,
         hf_dataset,
         tokenizer,
-        sequence_length=16,
+        sequence_length=768,
         stride=None,
     ):
         self.dataset = hf_dataset
@@ -237,6 +237,7 @@ class CoreSurfSequenceDataset(Dataset):
         return {
             "piece_id": piece["piece_id"],
             "caption": piece["caption"],
+            "caption_embedding": piece["caption_embedding"],
 
             "bar_indices": [
                 bar["bar_index"] for bar in bars
@@ -430,6 +431,16 @@ def coresurf_collate_fn(
             ),
         }
 
+    caption_embeddings = torch.as_tensor(
+        [item["caption_embedding"] for item in batch],
+        dtype=torch.float32,
+    )
+    if caption_embeddings.ndim != 2 or caption_embeddings.shape[0] != batch_size:
+        raise ValueError(
+            "Expected caption embeddings with shape [batch_size, embedding_dim], "
+            f"got {tuple(caption_embeddings.shape)}"
+        )
+
     # ---------------------------------------------------------
     # Return batch
     # ---------------------------------------------------------
@@ -456,6 +467,7 @@ def coresurf_collate_fn(
         "bar_mask": bar_mask,
 
         "captions": captions,
+        "caption_embeddings": caption_embeddings,
         "piece_ids": [
             item["piece_id"] for item in batch
         ],
@@ -473,7 +485,7 @@ def make_coresurf_dataloaders(
     tokenizer,
     text_tokenizer=None,
     batch_size=8,
-    sequence_length=16,
+    sequence_length=768,
     stride=None,
     num_workers=4,
     max_caption_length=128,
