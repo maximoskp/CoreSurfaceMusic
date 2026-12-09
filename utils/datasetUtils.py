@@ -1,6 +1,20 @@
+import random
+
 import torch
 from torch.utils.data import Dataset, DataLoader
 from functools import partial
+
+def select_random_ids(ids, percentage):
+    """Return a random subset containing `percentage` of `ids`.
+
+    The percentage must be between 0 and 1; fractional item counts are
+    rounded down to the nearest whole item.
+    """
+    if not 0 <= percentage <= 1:
+        raise ValueError("percentage must be between 0 and 1")
+
+    return random.sample(ids, int(len(ids) * percentage))
+# end select_random_ids
 
 def make_decoder_sequences(
     prefix_ids,
@@ -56,10 +70,18 @@ class CoreSurfSequenceDataset(Dataset):
         tokenizer,
         sequence_length=768,
         stride=None,
+        use_surface_previous=False,
+        use_surface_next=False,
+        use_surface_try_to_include=0 # percentage between 0 and 1
     ):
         self.dataset = hf_dataset
         self.tokenizer = tokenizer
         self.sequence_length = sequence_length
+        self.use_surface_previous = use_surface_previous
+        self.use_surface_next = use_surface_next
+        if use_surface_try_to_include < 0 or use_surface_try_to_include > 1:
+            ValueError("0 <= use_surface_try_to_include <= 1")
+        self.use_surface_try_to_include = use_surface_try_to_include
 
         if sequence_length <= 0:
             raise ValueError("sequence_length must be positive")
@@ -126,6 +148,8 @@ class CoreSurfSequenceDataset(Dataset):
         core_end_id = core_vocab["Surface"]
 
         previous_bar_id = surface_vocab["Previous_Bar"]
+        next_bar_id = surface_vocab["Next_Bar"]
+        try_to_include_bar_id = surface_vocab["Try_To_Include"]
         surface_eos_id = surface_vocab["EOS_None"]
 
         # -----------------------------------------------------
@@ -142,6 +166,7 @@ class CoreSurfSequenceDataset(Dataset):
         surface_decoder_labels = []
 
         previous_surface_ids = []
+        next_surface_ids = []
 
         # -----------------------------------------------------
         # Process every bar in the selected window.
@@ -170,6 +195,19 @@ class CoreSurfSequenceDataset(Dataset):
                 ]
 
             previous_surface_ids.append(previous)
+
+            # ================================================
+            # Next bar context
+            # ================================================
+
+            if global_bar_idx >= end-1:
+                next = []
+            else:
+                next = all_bars[global_bar_idx + 1][
+                    "surface_decoder_surface_ids"
+                ]
+
+            next_surface_ids.append(next)
 
             # ================================================
             # Core decoder
@@ -216,6 +254,30 @@ class CoreSurfSequenceDataset(Dataset):
                 + previous
                 + bar["surface_decoder_core_prefix_ids"]
             )
+
+            if self.use_surface_previous:
+                surface_prefix = (
+                    [previous_bar_id]
+                    + previous
+                    + surface_prefix
+                )
+
+            if self.use_surface_next:
+                surface_prefix = (
+                    [next_bar_id]
+                    + next
+                    + surface_prefix
+                )
+
+            if self.use_surface_try_to_include > 0:
+                surface_prefix = (
+                    [try_to_include_bar_id]
+                    + select_random_ids(
+                        bar["surface_decoder_surface_ids"],
+                        self.use_surface_try_to_include
+                    )
+                    + surface_prefix
+                )
 
             surface_target = (
                 bar["surface_decoder_surface_ids"]
@@ -489,11 +551,17 @@ def make_coresurf_dataloaders(
     stride=None,
     num_workers=4,
     max_caption_length=128,
+    use_surface_previous=False,
+    use_surface_next=False,
+    use_surface_try_to_include=0 # percentage between 0 and 1
 ):
 
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
 
+    if use_surface_try_to_include < 0 or use_surface_try_to_include > 1:
+        ValueError("0 <= use_surface_try_to_include <= 1")
+    
     collate = partial(
         coresurf_collate_fn,
         tokenizer=tokenizer,
@@ -510,6 +578,9 @@ def make_coresurf_dataloaders(
             tokenizer=tokenizer,
             sequence_length=sequence_length,
             stride=stride,
+            use_surface_previous=use_surface_previous,
+            use_surface_next=use_surface_next,
+            use_surface_try_to_include=use_surface_try_to_include
         )
 
         loaders[split] = DataLoader(

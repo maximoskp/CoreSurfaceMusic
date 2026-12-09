@@ -258,10 +258,6 @@ def build_remi_plus_tokenizer(
         chord_vocab = ["Chord"]
         chord_vocab.extend(f"Root_{root_pc}" for root_pc in range(12))
         chord_vocab.extend(f"Chord_PC_{pc}" for pc in range(12))
-    # marker_tokens = [
-    #     "Core", "Surface", "Instruments", "Chords",
-    #     "Previous_bar", "Next_bar", "Try_to_include",
-    # ]
     for token_str in (
         chord_vocab
         + sorted(CORE_MARKERS)
