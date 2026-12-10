@@ -58,7 +58,6 @@ from datasets import load_from_disk
 from tokenizer import build_remi_plus_tokenizer
 from datasetUtils import make_coresurf_dataloaders
 from coresurf_models import build_coresurf_model
-from models.text_models import TextProjection
 
 
 # ---------------------------------------------------------------------------
@@ -96,15 +95,14 @@ def move_batch_to_device(batch: dict, device: torch.device) -> dict:
     return moved
 
 
-def get_text_latents(batch: dict, projection: nn.Module,
-                     device: torch.device) -> torch.Tensor:
+def get_caption_embeddings(batch: dict, device: torch.device) -> torch.Tensor:
     embeddings = batch["caption_embeddings"]
     if embeddings.ndim != 2:
         raise ValueError(
             "Expected caption_embeddings with shape [batch_size, embedding_dim], "
             f"got {tuple(embeddings.shape)}"
         )
-    return projection(embeddings.to(device, non_blocking=True))
+    return embeddings.to(device, non_blocking=True)
 
 
 # ---------------------------------------------------------------------------
@@ -279,7 +277,8 @@ def strip_previous_bar_surface_prefix(batch: dict, tokenizer) -> dict:
 def prepare_stage12_batch(batch: dict, tokenizer, mask_ratio: float,
                           generator: Optional[torch.Generator] = None) -> Tuple[dict, tuple, torch.Tensor]:
     """Prepare surface-only masked reconstruction conditioned on full core."""
-    result = strip_previous_bar_surface_prefix(batch, tokenizer)
+    # result = strip_previous_bar_surface_prefix(batch, tokenizer)
+    result = dict(batch)
     target_bars = sample_target_bars(batch["bar_mask"], mask_ratio, generator)
 
     result["surface_ids"], result["surface_mask"] = replace_bars_with_mask(
@@ -302,7 +301,7 @@ def prepare_stage12_batch(batch: dict, tokenizer, mask_ratio: float,
 # ---------------------------------------------------------------------------
 
 
-def configure_stage(model: nn.Module, text_projection: nn.Module, stage: str) -> None:
+def configure_stage(model: nn.Module, stage: str) -> None:
     """Set trainability for the requested stage."""
     if stage == "stage1":
         set_requires_grad(model.core_encoder, True)
@@ -319,7 +318,7 @@ def configure_stage(model: nn.Module, text_projection: nn.Module, stage: str) ->
     else:
         raise ValueError(f"Unknown stage: {stage}")
 
-    set_requires_grad(text_projection, True)
+    set_requires_grad(model.text_projection, True)
 
 
 def set_stage_train_eval_modes(model: nn.Module, stage: str) -> None:
@@ -332,10 +331,9 @@ def set_stage_train_eval_modes(model: nn.Module, stage: str) -> None:
         model.core_decoder.eval()
 
 
-def build_optimizer(model: nn.Module, text_projection: nn.Module,
-                    learning_rate: float, weight_decay: float) -> torch.optim.Optimizer:
-    params = [p for p in list(model.parameters()) + list(text_projection.parameters())
-              if p.requires_grad]
+def build_optimizer(model: nn.Module, learning_rate: float,
+                    weight_decay: float) -> torch.optim.Optimizer:
+    params = [p for p in model.parameters() if p.requires_grad]
     return torch.optim.AdamW(params, lr=learning_rate, weight_decay=weight_decay)
 
 
@@ -362,15 +360,14 @@ def count_supervised_tokens(labels: torch.Tensor) -> int:
     return int(labels.ne(-100).sum().item())
 
 
-def run_epoch(model: nn.Module, text_projection: nn.Module,
-              loader: DataLoader, tokenizer,
+def run_epoch(model: nn.Module, loader: DataLoader, tokenizer,
               device: torch.device, stage: str, mask_ratio: float,
               optimizer=None, scheduler=None, grad_clip: float = 1.0,
               amp: bool = False, seed: int = 0, epoch: int = 0,
               log_interval: int = 100) -> dict:
     training = optimizer is not None
     set_stage_train_eval_modes(model, stage)
-    text_projection.train(training)
+    model.text_projection.train(training)
 
     scaler_enabled = amp and device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=scaler_enabled)
@@ -411,11 +408,11 @@ def run_epoch(model: nn.Module, text_projection: nn.Module,
             optimizer.zero_grad(set_to_none=True)
 
         with torch.set_grad_enabled(training):
-            text_latents = get_text_latents(batch, text_projection, device)
+            caption_embeddings = get_caption_embeddings(batch, device)
             with torch.autocast(device_type=device.type, dtype=torch.float16,
                                 enabled=scaler_enabled):
                 output = model(
-                    text_latents=text_latents,
+                    caption_embeddings=caption_embeddings,
                     batch=prepared,
                     decode_core=decode_core,
                     decode_surface=decode_surface,
@@ -468,13 +465,12 @@ def run_epoch(model: nn.Module, text_projection: nn.Module,
 # ---------------------------------------------------------------------------
 
 
-def save_checkpoint(path: Path, model: nn.Module, text_projection: nn.Module,
-                    optimizer, scheduler, stage: str, epoch: int,
+def save_checkpoint(path: Path, model: nn.Module, optimizer, scheduler,
+                    stage: str, epoch: int,
                     global_epoch: int, best_val: float, args, tokenizer) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "model": model.state_dict(),
-        "text_projection": text_projection.state_dict(),
         "optimizer": optimizer.state_dict() if optimizer is not None else None,
         "scheduler": scheduler.state_dict() if scheduler is not None else None,
         "stage": stage,
@@ -498,11 +494,9 @@ def save_checkpoint(path: Path, model: nn.Module, text_projection: nn.Module,
     torch.save(payload, path)
 
 
-def load_checkpoint(path: Path, model: nn.Module, text_projection: nn.Module,
-                    device: torch.device):
+def load_checkpoint(path: Path, model: nn.Module, device: torch.device):
     checkpoint = torch.load(path, map_location=device, weights_only=False)
     model.load_state_dict(checkpoint["model"])
-    text_projection.load_state_dict(checkpoint["text_projection"])
     rng = checkpoint.get("rng_state")
     if rng:
         random.setstate(rng["python"])
@@ -550,6 +544,10 @@ def parse_args():
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--max-caption-length", type=int, default=128,
                         help="Retained for compatibility with the collator; cached embeddings are used")
+
+    parser.add_argument("--use_surface_previous", type=bool, default=False)
+    parser.add_argument("--use_surface_next", type=bool, default=False)
+    parser.add_argument("--use_surface_try_to_include", type=float, default=0.5)
 
     parser.add_argument("--mask-ratio", type=float, default=0.25)
     parser.add_argument("--stage1-lr", type=float, default=2e-4)
@@ -632,10 +630,14 @@ def main():
         stride=args.stride,
         num_workers=args.num_workers,
         max_caption_length=args.max_caption_length,
+        use_surface_previous=args.use_surface_previous,
+        use_surface_next=args.use_surface_next,
+        use_surface_try_to_include=args.use_surface_try_to_include
     )
 
     model = build_coresurf_model(
         tokenizer,
+        text_embedding_dim=text_dim,
         d_model=args.d_model,
         max_bars=args.max_bars,
         core_encoder_max_length=args.core_encoder_max_length,
@@ -649,10 +651,6 @@ def main():
         ff_dim=args.ff_dim,
         dropout=args.dropout,
     ).to(device)
-    text_projection = TextProjection(
-        input_dim=text_dim,
-        output_dim=args.d_model,
-    ).to(device)
 
     start_stage = "stage1"
     start_epoch = 0
@@ -660,7 +658,7 @@ def main():
     resume_checkpoint = None
     if args.resume:
         print(f"Loading checkpoint: {args.resume}")
-        resume_checkpoint = load_checkpoint(Path(args.resume), model, text_projection, device)
+        resume_checkpoint = load_checkpoint(Path(args.resume), model, device)
         saved_vocabs = resume_checkpoint.get("tokenizer_vocabs", {})
         for vocab_name in ("core_encoder_vocab", "surface_encoder_vocab",
                            "core_decoder_vocab", "surface_decoder_vocab"):
@@ -692,8 +690,8 @@ def main():
                 continue
             resume_reached = True
 
-        configure_stage(model, text_projection, stage)
-        optimizer = build_optimizer(model, text_projection, lr, args.weight_decay)
+        configure_stage(model, stage)
+        optimizer = build_optimizer(model, lr, args.weight_decay)
         steps_per_epoch = len(loaders["train"])
         # Keep the original stage schedule length when resuming so the saved
         # scheduler state continues on the same learning-rate trajectory.
@@ -714,7 +712,7 @@ def main():
 
         print("\n" + "=" * 78)
         print(f"{stage.upper()} | epochs={epochs} | trainable parameters="
-              f"{count_trainable_parameters(model) + count_trainable_parameters(text_projection):,}")
+              f"{count_trainable_parameters(model):,}")
         print("=" * 78)
 
         for stage_epoch in range(stage_start_epoch, epochs):
@@ -722,14 +720,14 @@ def main():
             print(f"\n{stage} epoch {stage_epoch + 1}/{epochs} (global {global_epoch})")
 
             train_metrics = run_epoch(
-                model, text_projection, loaders["train"], tokenizer,
+                model, loaders["train"], tokenizer,
                 device, stage, args.mask_ratio, optimizer=optimizer,
                 scheduler=scheduler, grad_clip=args.grad_clip, amp=amp,
                 seed=args.seed + 17, epoch=stage_epoch,
                 log_interval=args.log_interval,
             )
             val_metrics = run_epoch(
-                model, text_projection, loaders["validation"], tokenizer,
+                model, loaders["validation"], tokenizer,
                 device, stage, args.mask_ratio, optimizer=None, scheduler=None,
                 grad_clip=args.grad_clip, amp=amp,
                 seed=args.seed + 1000003, epoch=stage_epoch,
@@ -760,11 +758,11 @@ def main():
             if val_metrics["loss"] < best_val:
                 best_val = val_metrics["loss"]
                 best_path = output_dir / f"best_{stage}.pt"
-                save_checkpoint(best_path, model, text_projection, optimizer, scheduler,
+                save_checkpoint(best_path, model, optimizer, scheduler,
                                 stage, stage_epoch, global_epoch, best_val, args, tokenizer)
                 print(f"  saved new best checkpoint: {best_path}")
 
-            save_checkpoint(last_path, model, text_projection, optimizer, scheduler,
+            save_checkpoint(last_path, model, optimizer, scheduler,
                             stage, stage_epoch, global_epoch, best_val, args, tokenizer)
 
         # When moving from Stage 1.1 to 1.2, keep the learned model weights,
@@ -775,7 +773,6 @@ def main():
     # Save a final model-only convenience checkpoint as well as last.pt.
     torch.save({
         "model": model.state_dict(),
-        "text_projection": text_projection.state_dict(),
         "d_model": args.d_model,
         "text_embedding_dim": text_dim,
         "tokenizer_vocabs": {

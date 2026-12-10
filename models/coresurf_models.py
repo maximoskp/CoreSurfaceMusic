@@ -13,8 +13,8 @@ coresurf_collate_fn:
     *_decoder_attention_mask: [B, bars, decoder_tokens]
     *_decoder_labels:         [B, bars, decoder_tokens]
 
-text_latents is supplied by the external text encoder:
-    [B, 512]
+caption_embeddings are supplied by the external text encoder:
+    [B, text_embedding_dim]
 
 The temporal Transformer is bidirectional over [caption, bar_0, ...].
 Each bar decoder receives:
@@ -28,6 +28,8 @@ from typing import Optional, Sequence
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from models.text_models import TextProjection
 
 
 def make_padding_mask(lengths_mask: torch.Tensor) -> torch.Tensor:
@@ -517,7 +519,7 @@ class ConditionalAutoregressiveDecoder(nn.Module):
 
 
 class CoreSurfModel(nn.Module):
-    """Top-level model joining component encoders, temporal encoder, decoders."""
+    """Top-level model joining text projection, encoders, temporal encoder, decoders."""
 
     def __init__(
         self,
@@ -532,6 +534,7 @@ class CoreSurfModel(nn.Module):
         core_decoder_allowed_output_ids: Sequence[int],
         surface_decoder_allowed_output_ids: Sequence[int],
         surface_decoder_eos_id: int,
+        text_embedding_dim: int = 384,
         d_model: int = 512,
         max_bars: int = 768,
         core_encoder_max_length: int = 64,
@@ -599,6 +602,10 @@ class CoreSurfModel(nn.Module):
             pad_id=surface_decoder_pad_id,
             allowed_output_ids=surface_decoder_allowed_output_ids,
             eos_id=surface_decoder_eos_id,
+        )
+        self.text_projection = TextProjection(
+            input_dim=text_embedding_dim,
+            output_dim=d_model,
         )
 
     def encode_components(
@@ -696,7 +703,7 @@ class CoreSurfModel(nn.Module):
 
     def forward(
         self,
-        text_latents: torch.Tensor,
+        caption_embeddings: torch.Tensor,
         batch: dict,
         decode_core: bool = True,
         decode_surface: bool = True,
@@ -720,6 +727,7 @@ class CoreSurfModel(nn.Module):
         at every real bar. That mode is useful for conditional experiments,
         but is not leakage-free self-reconstruction training.
         """
+        text_latents = self.text_projection(caption_embeddings)
         core_latents, surface_latents = self.encode_components(
             text_latents=text_latents,
             core_ids=batch["core_ids"],
