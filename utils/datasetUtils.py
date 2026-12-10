@@ -3,6 +3,7 @@ import random
 import torch
 from torch.utils.data import Dataset, DataLoader
 from functools import partial
+import numpy as np
 
 def select_random_ids(ids, percentage):
     """Return a random subset containing `percentage` of `ids`.
@@ -68,10 +69,10 @@ class CoreSurfSequenceDataset(Dataset):
         self,
         hf_dataset,
         tokenizer,
-        sequence_length=768,
+        sequence_length=16,
         stride=None,
-        use_surface_previous=False,
-        use_surface_next=False,
+        use_surface_previous=0, # percentage between 0 and 1
+        use_surface_next=0, # percentage between 0 and 1
         use_surface_try_to_include=0 # percentage between 0 and 1
     ):
         self.dataset = hf_dataset
@@ -80,7 +81,7 @@ class CoreSurfSequenceDataset(Dataset):
         self.use_surface_previous = use_surface_previous
         self.use_surface_next = use_surface_next
         if use_surface_try_to_include < 0 or use_surface_try_to_include > 1:
-            ValueError("0 <= use_surface_try_to_include <= 1")
+            raise ValueError("0 <= use_surface_try_to_include <= 1")
         self.use_surface_try_to_include = use_surface_try_to_include
 
         if sequence_length <= 0:
@@ -249,35 +250,52 @@ class CoreSurfSequenceDataset(Dataset):
             # current bar surface events
             # EOS_None
 
-            surface_prefix = (
-                [previous_bar_id]
-                + previous
-                + bar["surface_decoder_core_prefix_ids"]
-            )
+            surface_prefix = []
 
-            if self.use_surface_previous:
-                surface_prefix = (
-                    [previous_bar_id]
-                    + previous
-                    + surface_prefix
-                )
+            if self.use_surface_previous > np.random.rand():
+                surface_prefix += [previous_bar_id] + previous
 
-            if self.use_surface_next:
-                surface_prefix = (
-                    [next_bar_id]
-                    + next
-                    + surface_prefix
-                )
+            if self.use_surface_next > np.random.rand():
+                surface_prefix += [next_bar_id] + next
 
             if self.use_surface_try_to_include > 0:
-                surface_prefix = (
+                surface_prefix += (
                     [try_to_include_bar_id]
                     + select_random_ids(
                         bar["surface_decoder_surface_ids"],
                         self.use_surface_try_to_include
                     )
-                    + surface_prefix
                 )
+
+            surface_prefix += bar["surface_decoder_core_prefix_ids"]
+
+            # surface_prefix = (
+            #     bar["surface_decoder_core_prefix_ids"]
+            # )
+
+            # if self.use_surface_previous > np.random.rand():
+            #     surface_prefix = (
+            #         [previous_bar_id]
+            #         + previous
+            #         + surface_prefix
+            #     )
+
+            # if self.use_surface_next > np.random.rand():
+            #     surface_prefix = (
+            #         [next_bar_id]
+            #         + next
+            #         + surface_prefix
+            #     )
+
+            # if self.use_surface_try_to_include > 0:
+            #     surface_prefix = (
+            #         [try_to_include_bar_id]
+            #         + select_random_ids(
+            #             bar["surface_decoder_surface_ids"],
+            #             self.use_surface_try_to_include
+            #         )
+            #         + surface_prefix
+            #     )
 
             surface_target = (
                 bar["surface_decoder_surface_ids"]
@@ -547,8 +565,8 @@ def make_coresurf_dataloaders(
     tokenizer,
     text_tokenizer=None,
     batch_size=8,
-    sequence_length=768,
-    stride=None,
+    sequence_length=16,
+    stride=8,
     num_workers=4,
     max_caption_length=128,
     use_surface_previous=False,
@@ -560,7 +578,7 @@ def make_coresurf_dataloaders(
         raise ValueError("batch_size must be positive")
 
     if use_surface_try_to_include < 0 or use_surface_try_to_include > 1:
-        ValueError("0 <= use_surface_try_to_include <= 1")
+        raise ValueError("0 <= use_surface_try_to_include <= 1")
     
     collate = partial(
         coresurf_collate_fn,

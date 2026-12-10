@@ -55,9 +55,9 @@ from torch.utils.data import DataLoader
 
 from datasets import load_from_disk
 
-from tokenizer import build_remi_plus_tokenizer
-from datasetUtils import make_coresurf_dataloaders
-from coresurf_models import build_coresurf_model
+from utils.tokenizer import build_remi_plus_tokenizer
+from utils.datasetUtils import make_coresurf_dataloaders
+from models.coresurf_models import build_coresurf_model
 
 
 # ---------------------------------------------------------------------------
@@ -71,29 +71,29 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-
+# end set_seed
 
 def seed_worker(worker_id: int) -> None:
     worker_seed = torch.initial_seed() % (2**32)
     np.random.seed(worker_seed)
     random.seed(worker_seed)
-
+# end seed_worker
 
 def count_trainable_parameters(module: nn.Module) -> int:
     return sum(p.numel() for p in module.parameters() if p.requires_grad)
-
+# end count_trainable_parameters
 
 def set_requires_grad(module: nn.Module, enabled: bool) -> None:
     for parameter in module.parameters():
         parameter.requires_grad = enabled
-
+# end set_requires_grad
 
 def move_batch_to_device(batch: dict, device: torch.device) -> dict:
     moved = {}
     for key, value in batch.items():
         moved[key] = value.to(device, non_blocking=True) if torch.is_tensor(value) else value
     return moved
-
+# end move_batch_to_device
 
 def get_caption_embeddings(batch: dict, device: torch.device) -> torch.Tensor:
     embeddings = batch["caption_embeddings"]
@@ -103,7 +103,7 @@ def get_caption_embeddings(batch: dict, device: torch.device) -> torch.Tensor:
             f"got {tuple(embeddings.shape)}"
         )
     return embeddings.to(device, non_blocking=True)
-
+# end get_caption_embeddings
 
 # ---------------------------------------------------------------------------
 # Bar masking
@@ -140,7 +140,7 @@ def sample_target_bars(bar_mask: torch.Tensor, ratio: float,
         targets[b, selected] = True
 
     return targets
-
+# end sample_target_bars
 
 def replace_bars_with_mask(ids: torch.Tensor, token_mask: torch.Tensor,
                            target_bars: torch.Tensor, pad_id: int,
@@ -153,13 +153,13 @@ def replace_bars_with_mask(ids: torch.Tensor, token_mask: torch.Tensor,
     ids[..., 0][target_bars] = mask_id
     token_mask[..., 0][target_bars] = True
     return ids, token_mask
-
+# end replace_bars_with_mask
 
 def mask_labels_for_target_bars(labels: torch.Tensor, target_bars: torch.Tensor) -> torch.Tensor:
     labels = labels.clone()
     labels[~target_bars] = -100
     return labels
-
+# end mask_labels_for_target_bars
 
 def prepare_stage11_batch(batch: dict, tokenizer, mask_ratio: float,
                           generator: Optional[torch.Generator] = None) -> Tuple[dict, tuple, torch.Tensor]:
@@ -188,91 +188,7 @@ def prepare_stage11_batch(batch: dict, tokenizer, mask_ratio: float,
     # The surface decoder is not called in this stage.
     context_masks = (batch["bar_mask"], torch.zeros_like(batch["bar_mask"]))
     return result, context_masks, target_bars
-
-
-def strip_previous_bar_surface_prefix(batch: dict, tokenizer) -> dict:
-    """Remove Previous_Bar and prior surface tokens from decoder prompts.
-
-    datasetUtils currently builds:
-      Previous_Bar + previous_surface + Core + current_core + Surface + target
-
-    This function keeps:
-      Core + current_core + Surface + target
-
-    It reconstructs padding and labels using the shifted sequence contract in
-    datasetUtils.make_decoder_sequences().
-    """
-    result = dict(batch)
-    input_ids = batch["surface_decoder_input_ids"]
-    attention = batch["surface_decoder_attention_mask"].bool()
-    labels = batch["surface_decoder_labels"]
-
-    core_id = tokenizer.surface_decoder_vocab["Core"]
-    pad_id = tokenizer.surface_decoder_pad_id
-
-    rows = []
-    label_rows = []
-    batch_size, num_bars, _ = input_ids.shape
-
-    for b in range(batch_size):
-        piece_inputs = []
-        piece_labels = []
-        for t in range(num_bars):
-            valid_len = int(attention[b, t].sum().item())
-            if valid_len == 0:
-                piece_inputs.append([])
-                piece_labels.append([])
-                continue
-
-            ids = input_ids[b, t, :valid_len]
-            labs = labels[b, t, :valid_len]
-            core_positions = torch.nonzero(ids.eq(core_id), as_tuple=False).flatten()
-            if core_positions.numel() == 0:
-                raise ValueError("Could not find 'Core' marker in surface decoder prompt")
-            core_pos = int(core_positions[0].item())
-
-            target_positions = torch.nonzero(labs.ne(-100), as_tuple=False).flatten()
-            if target_positions.numel() == 0:
-                raise ValueError("Surface decoder sequence has no target labels")
-            first_target_pos = int(target_positions[0].item())
-            if core_pos > first_target_pos:
-                raise ValueError("Malformed surface sequence: Core marker occurs after target start")
-
-            new_ids = ids[core_pos:].tolist()
-            new_labels = ([-100] * (first_target_pos - core_pos)
-                          + labs[first_target_pos:].tolist())
-            if len(new_ids) != len(new_labels):
-                raise RuntimeError("Surface decoder input/label lengths diverged while stripping prefix")
-            piece_inputs.append(new_ids)
-            piece_labels.append(new_labels)
-
-        rows.append(piece_inputs)
-        label_rows.append(piece_labels)
-
-    max_len = max(1, max((len(seq) for row in rows for seq in row), default=0))
-    new_input = torch.full((batch_size, num_bars, max_len), pad_id,
-                           dtype=input_ids.dtype, device=input_ids.device)
-    new_attention = torch.zeros((batch_size, num_bars, max_len),
-                                dtype=torch.bool, device=input_ids.device)
-    new_labels = torch.full((batch_size, num_bars, max_len), -100,
-                            dtype=labels.dtype, device=labels.device)
-
-    for b in range(batch_size):
-        for t in range(num_bars):
-            seq = rows[b][t]
-            lab = label_rows[b][t]
-            if not seq:
-                continue
-            n = len(seq)
-            new_input[b, t, :n] = torch.as_tensor(seq, dtype=input_ids.dtype, device=input_ids.device)
-            new_attention[b, t, :n] = True
-            new_labels[b, t, :n] = torch.as_tensor(lab, dtype=labels.dtype, device=labels.device)
-
-    result["surface_decoder_input_ids"] = new_input
-    result["surface_decoder_attention_mask"] = new_attention
-    result["surface_decoder_labels"] = new_labels
-    return result
-
+# end prepare_stage11_batch
 
 def prepare_stage12_batch(batch: dict, tokenizer, mask_ratio: float,
                           generator: Optional[torch.Generator] = None) -> Tuple[dict, tuple, torch.Tensor]:
@@ -294,7 +210,7 @@ def prepare_stage12_batch(batch: dict, tokenizer, mask_ratio: float,
     # visible as explicit observations at target bars.
     context_masks = (batch["bar_mask"], batch["bar_mask"])
     return result, context_masks, target_bars
-
+# end prepare_stage12_batch
 
 # ---------------------------------------------------------------------------
 # Training stage setup
@@ -319,7 +235,7 @@ def configure_stage(model: nn.Module, stage: str) -> None:
         raise ValueError(f"Unknown stage: {stage}")
 
     set_requires_grad(model.text_projection, True)
-
+# end configure_stage
 
 def set_stage_train_eval_modes(model: nn.Module, stage: str) -> None:
     model.train()
@@ -329,13 +245,13 @@ def set_stage_train_eval_modes(model: nn.Module, stage: str) -> None:
     else:
         model.core_encoder.eval()
         model.core_decoder.eval()
-
+# end set_stage_train_eval_modes
 
 def build_optimizer(model: nn.Module, learning_rate: float,
                     weight_decay: float) -> torch.optim.Optimizer:
     params = [p for p in model.parameters() if p.requires_grad]
     return torch.optim.AdamW(params, lr=learning_rate, weight_decay=weight_decay)
-
+# end build_optimizer
 
 def build_scheduler(optimizer, total_steps: int, warmup_steps: int):
     if total_steps <= 0:
@@ -349,7 +265,7 @@ def build_scheduler(optimizer, total_steps: int, warmup_steps: int):
         return max(0.0, float(total_steps - step) / float(remaining))
 
     return torch.optim.lr_scheduler.LambdaLR(optimizer, scale)
-
+# end build_scheduler
 
 # ---------------------------------------------------------------------------
 # Epoch execution and metrics
@@ -358,7 +274,7 @@ def build_scheduler(optimizer, total_steps: int, warmup_steps: int):
 
 def count_supervised_tokens(labels: torch.Tensor) -> int:
     return int(labels.ne(-100).sum().item())
-
+# end count_supervised_tokens
 
 def run_epoch(model: nn.Module, loader: DataLoader, tokenizer,
               device: torch.device, stage: str, mask_ratio: float,
@@ -458,7 +374,7 @@ def run_epoch(model: nn.Module, loader: DataLoader, tokenizer,
         "skipped_batches": skipped_batches,
         "seconds": elapsed,
     }
-
+# end run_epoch
 
 # ---------------------------------------------------------------------------
 # Checkpointing and logs
@@ -492,7 +408,7 @@ def save_checkpoint(path: Path, model: nn.Module, optimizer, scheduler,
         },
     }
     torch.save(payload, path)
-
+# end save_checkpoint
 
 def load_checkpoint(path: Path, model: nn.Module, device: torch.device):
     checkpoint = torch.load(path, map_location=device, weights_only=False)
@@ -505,7 +421,7 @@ def load_checkpoint(path: Path, model: nn.Module, device: torch.device):
         if torch.cuda.is_available() and rng.get("cuda") is not None:
             torch.cuda.set_rng_state_all(rng["cuda"])
     return checkpoint
-
+# end load_checkpoint
 
 def append_metrics(path: Path, row: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -518,12 +434,12 @@ def append_metrics(path: Path, row: dict) -> None:
         if not exists:
             writer.writeheader()
         writer.writerow({k: row.get(k, "") for k in fields})
-
+# end append_metrics
 
 def write_jsonl(path: Path, record: dict) -> None:
     with path.open("a") as handle:
         handle.write(json.dumps(record, default=str) + "\n")
-
+# end write_jsonl
 
 # ---------------------------------------------------------------------------
 # Main
@@ -542,12 +458,12 @@ def parse_args():
     parser.add_argument("--sequence-length", type=int, default=16)
     parser.add_argument("--stride", type=int, default=None)
     parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--max-caption-length", type=int, default=128,
+    parser.add_argument("--max-caption-length", type=int, default=512,
                         help="Retained for compatibility with the collator; cached embeddings are used")
 
-    parser.add_argument("--use_surface_previous", type=bool, default=False)
-    parser.add_argument("--use_surface_next", type=bool, default=False)
-    parser.add_argument("--use_surface_try_to_include", type=float, default=0.5)
+    parser.add_argument("--use_surface_previous", type=float, default=0.0)
+    parser.add_argument("--use_surface_next", type=float, default=0.0)
+    parser.add_argument("--use_surface_try_to_include", type=float, default=0.0)
 
     parser.add_argument("--mask-ratio", type=float, default=0.25)
     parser.add_argument("--stage1-lr", type=float, default=2e-4)
@@ -557,15 +473,15 @@ def parse_args():
     parser.add_argument("--grad-clip", type=float, default=1.0)
 
     parser.add_argument("--d-model", type=int, default=512)
-    parser.add_argument("--max-bars", type=int, default=768)
-    parser.add_argument("--core-encoder-max-length", type=int, default=64)
-    parser.add_argument("--surface-encoder-max-length", type=int, default=512)
-    parser.add_argument("--core-decoder-max-length", type=int, default=128)
-    parser.add_argument("--surface-decoder-max-length", type=int, default=1024)
-    parser.add_argument("--encoder-layers", type=int, default=4)
-    parser.add_argument("--temporal-layers", type=int, default=8)
-    parser.add_argument("--decoder-layers", type=int, default=6)
-    parser.add_argument("--n-heads", type=int, default=8)
+    parser.add_argument("--max-bars", type=int, default=16)
+    parser.add_argument("--core-encoder-max-length", type=int, default=128)
+    parser.add_argument("--surface-encoder-max-length", type=int, default=2048)
+    parser.add_argument("--core-decoder-max-length", type=int, default=256)
+    parser.add_argument("--surface-decoder-max-length", type=int, default=4096)
+    parser.add_argument("--encoder-layers", type=int, default=3)
+    parser.add_argument("--temporal-layers", type=int, default=4)
+    parser.add_argument("--decoder-layers", type=int, default=3)
+    parser.add_argument("--n-heads", type=int, default=4)
     parser.add_argument("--ff-dim", type=int, default=2048)
     parser.add_argument("--dropout", type=float, default=0.1)
 
@@ -577,7 +493,7 @@ def parse_args():
     parser.add_argument("--beat-res", type=int, default=12)
     parser.add_argument("--no-chord-symbols", action="store_true")
     return parser.parse_args()
-
+# end parse_args
 
 def main():
     args = parse_args()

@@ -23,6 +23,7 @@ Each bar decoder receives:
   3. its token prompt and autoregressive token history.
 """
 
+import math
 from typing import Optional, Sequence
 
 import torch
@@ -35,6 +36,53 @@ from models.text_models import TextProjection
 def make_padding_mask(lengths_mask: torch.Tensor) -> torch.Tensor:
     """Convert True=valid masks to PyTorch True=padding masks."""
     return ~lengths_mask.bool()
+
+
+class RelativePositionBias(nn.Module):
+    """Learn a shared, signed T5-style bias from bucketed relative distances.
+
+    Short distances receive individual buckets; longer distances are grouped
+    logarithmically. The returned [L, L] tensor is added to self-attention
+    scores and is shared across attention heads.
+    """
+
+    def __init__(self, num_buckets: int = 32, max_distance: int = 128):
+        super().__init__()
+        max_exact = num_buckets // 4
+        if num_buckets < 4 or num_buckets % 2:
+            raise ValueError("num_buckets must be an even number of at least 4")
+        if max_distance <= max_exact:
+            raise ValueError("max_distance must exceed the exact-distance range")
+
+        self.num_buckets = num_buckets
+        self.max_distance = max_distance
+        self.bias = nn.Embedding(num_buckets, 1)
+        nn.init.zeros_(self.bias.weight)
+
+    def forward(self, length: int, device: torch.device) -> torch.Tensor:
+        positions = torch.arange(length, device=device)
+        relative_position = positions[None, :] - positions[:, None]
+        direction_offset = (
+            (relative_position > 0).long() * (self.num_buckets // 2)
+        )
+        distance = relative_position.abs()
+
+        buckets_per_direction = self.num_buckets // 2
+        max_exact = buckets_per_direction // 2
+        logarithmic_bucket = max_exact + (
+            torch.log(
+                distance.clamp_min(max_exact).float() / max_exact
+            )
+            / math.log(self.max_distance / max_exact)
+            * (buckets_per_direction - max_exact)
+        ).long()
+        logarithmic_bucket = logarithmic_bucket.clamp(
+            max=buckets_per_direction - 1
+        )
+        bucket = direction_offset + torch.where(
+            distance < max_exact, distance, logarithmic_bucket
+        )
+        return self.bias(bucket).squeeze(-1)
 
 
 class ComponentEncoder(nn.Module):
@@ -50,7 +98,7 @@ class ComponentEncoder(nn.Module):
         self,
         vocab_size: int,
         d_model: int = 512,
-        max_length: int = 512,
+        max_length: int = 1024,
         pad_id: int = 0,
         n_layers: int = 4,
         n_heads: int = 8,
@@ -66,7 +114,7 @@ class ComponentEncoder(nn.Module):
         self.token_embedding = nn.Embedding(
             vocab_size, d_model, padding_idx=pad_id
         )
-        self.position_embedding = nn.Embedding(max_length, d_model)
+        self.relative_position_bias = RelativePositionBias()
 
         layer = nn.TransformerEncoderLayer(
             d_model=d_model,
@@ -103,10 +151,12 @@ class ComponentEncoder(nn.Module):
 
         batch_size, num_bars, seq_len = input_ids.shape
         if seq_len > self.max_length:
-            raise ValueError(
-                f"Component sequence length {seq_len} exceeds "
-                f"configured maximum {self.max_length}"
-            )
+            print(f"WARNING: Encoder sequence length {seq_len}")
+            print(f"exceeds configured maximum {self.max_length}")
+            # raise ValueError(
+            #     f"Component sequence length {seq_len} exceeds "
+            #     f"configured maximum {self.max_length}"
+            # )
 
         if attention_mask is None:
             attention_mask = input_ids.ne(self.pad_id)
@@ -125,13 +175,17 @@ class ComponentEncoder(nn.Module):
         if empty_rows.any():
             safe_valid[empty_rows, 0] = True
 
-        positions = torch.arange(seq_len, device=input_ids.device)
         x = self.token_embedding(flat_ids)
-        x = x + self.position_embedding(positions)[None, :, :]
+        attention_bias = self.relative_position_bias(seq_len, input_ids.device)
+        padding_bias = torch.zeros(
+            safe_valid.shape, dtype=x.dtype, device=x.device
+        )
+        padding_bias.masked_fill_(~safe_valid, torch.finfo(x.dtype).min)
 
         x = self.transformer(
             x,
-            src_key_padding_mask=~safe_valid,
+            mask=attention_bias.to(dtype=x.dtype),
+            src_key_padding_mask=padding_bias,
         )
         x = self.output_norm(x)
 
@@ -160,7 +214,7 @@ class TemporalEncoder(nn.Module):
     def __init__(
         self,
         d_model: int = 512,
-        max_bars: int = 768,
+        max_bars: int = 16,
         n_layers: int = 8,
         n_heads: int = 8,
         ff_dim: int = 2048,
@@ -185,6 +239,8 @@ class TemporalEncoder(nn.Module):
         self.missing_surface = nn.Parameter(torch.zeros(d_model))
 
         self.bar_norm = nn.LayerNorm(d_model)
+        # Absolute positions are retained at the bar level: unlike variable
+        # token prompts, bars have a meaningful global order in the piece.
         self.position_embedding = nn.Embedding(max_bars + 1, d_model)
         self.input_dropout = nn.Dropout(dropout)
 
@@ -290,9 +346,13 @@ class ConditionalAutoregressiveDecoder(nn.Module):
     """
     Causal Transformer decoder with:
       - a continuous latent prefix at decoder position zero;
-      - causal self-attention over prompt/history tokens;
+      - bucketed relative-position bias in causal self-attention;
       - cross-attention to the full temporal sequence;
       - optional output-vocabulary restriction.
+
+    There are no learned absolute token-position embeddings. Consequently,
+    the same local/relative structure can be used with prompts of different
+    lengths and with different inpainting prefix layouts.
 
     Decoder input IDs are the shifted inputs produced by
     datasetUtils.make_decoder_sequences. The returned logits align with
@@ -322,8 +382,9 @@ class ConditionalAutoregressiveDecoder(nn.Module):
         self.token_embedding = nn.Embedding(
             vocab_size, d_model, padding_idx=pad_id
         )
-        # +1 for the continuous latent prefix.
-        self.position_embedding = nn.Embedding(max_length + 1, d_model)
+        # Decoder token positions are represented by a T5-style bucketed
+        # relative attention bias, not learned absolute position embeddings.
+        self.relative_position_bias = RelativePositionBias()
         self.input_norm = nn.LayerNorm(d_model)
 
         layer = nn.TransformerDecoderLayer(
@@ -381,9 +442,11 @@ class ConditionalAutoregressiveDecoder(nn.Module):
 
         batch_size, seq_len = input_ids.shape
         if seq_len > self.max_length:
-            raise ValueError(
-                f"Decoder input length {seq_len} exceeds max_length={self.max_length}"
-            )
+            print(f"WARNING: Decoder sequence length {seq_len}")
+            print(f"exceeds configured maximum {self.max_length}")
+            # raise ValueError(
+            #     f"Decoder input length {seq_len} exceeds max_length={self.max_length}"
+            # )
 
         if attention_mask is None:
             attention_mask = input_ids.ne(self.pad_id)
@@ -399,8 +462,9 @@ class ConditionalAutoregressiveDecoder(nn.Module):
         latent_x = latent.unsqueeze(1)
         x = torch.cat([latent_x, token_x], dim=1)
 
-        positions = torch.arange(seq_len + 1, device=input_ids.device)
-        x = self.input_norm(x + self.position_embedding(positions)[None])
+        # No absolute position vectors are added. Relative distances enter
+        # decoder self-attention as an additive attention bias below.
+        x = self.input_norm(x)
 
         # Position zero is the continuous latent prefix and is always valid.
         tgt_valid = torch.cat(
@@ -412,8 +476,27 @@ class ConditionalAutoregressiveDecoder(nn.Module):
             ],
             dim=1,
         )
-        tgt_padding_mask = ~tgt_valid
+        # PyTorch expects the attention mask and target key-padding mask to
+        # have matching types. Keep both additive floating-point masks.
+        tgt_padding_mask = torch.zeros(
+            tgt_valid.shape, dtype=x.dtype, device=x.device
+        )
+        tgt_padding_mask.masked_fill_(
+            ~tgt_valid, torch.finfo(x.dtype).min
+        )
 
+        # Relative bias is defined over the actual token sequence. The
+        # continuous latent prefix receives a neutral (zero) bias to every
+        # position, so its relation to a token does not depend on prompt
+        # length or on an arbitrary token-distance convention.
+        token_bias = self.relative_position_bias(seq_len, input_ids.device)
+        attention_bias = torch.zeros(
+            seq_len + 1, seq_len + 1, dtype=x.dtype, device=x.device
+        )
+        attention_bias[1:, 1:] = token_bias.to(dtype=x.dtype)
+
+        # Apply causality to the additive relative-position bias. The latent
+        # prefix remains visible to all token positions; future tokens do not.
         causal_mask = torch.triu(
             torch.ones(
                 seq_len + 1, seq_len + 1,
@@ -422,11 +505,14 @@ class ConditionalAutoregressiveDecoder(nn.Module):
             ),
             diagonal=1,
         )
+        attention_bias.masked_fill_(
+            causal_mask, torch.finfo(x.dtype).min
+        )
 
         hidden = self.transformer(
             tgt=x,
             memory=temporal_memory,
-            tgt_mask=causal_mask,
+            tgt_mask=attention_bias,
             tgt_key_padding_mask=tgt_padding_mask,
             memory_key_padding_mask=memory_padding_mask,
         )
@@ -536,7 +622,7 @@ class CoreSurfModel(nn.Module):
         surface_decoder_eos_id: int,
         text_embedding_dim: int = 384,
         d_model: int = 512,
-        max_bars: int = 768,
+        max_bars: int = 16,
         core_encoder_max_length: int = 64,
         surface_encoder_max_length: int = 512,
         core_decoder_max_length: int = 64,
