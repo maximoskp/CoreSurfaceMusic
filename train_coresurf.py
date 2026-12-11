@@ -276,6 +276,51 @@ def count_supervised_tokens(labels: torch.Tensor) -> int:
     return int(labels.ne(-100).sum().item())
 # end count_supervised_tokens
 
+def validate_dataset_token_ids(dataset_dict, tokenizer) -> None:
+    vocab_fields = (
+        ("core_ids", "core_tokens", "core_encoder_vocab"),
+        ("surface_ids", "surface_tokens", "surface_encoder_vocab"),
+        ("core_decoder_event_ids", "core_tokens", "core_decoder_vocab"),
+        ("surface_decoder_surface_ids", "surface_tokens", "surface_decoder_vocab"),
+    )
+
+    for split_name in ("train", "validation", "test"):
+        split = dataset_dict[split_name]
+        if len(split) == 0:
+            continue
+
+        piece = split[0]
+        for bar_index, bar in enumerate(piece["bars"]):
+            checks = [
+                (ids_field, bar[tokens_field], getattr(tokenizer, vocab_field))
+                for ids_field, tokens_field, vocab_field in vocab_fields
+            ]
+            checks.append((
+                "surface_decoder_core_prefix_ids",
+                ["Core", *bar["core_tokens"], "Surface"],
+                tokenizer.surface_decoder_vocab,
+            ))
+
+            for ids_field, tokens, vocab in checks:
+                try:
+                    expected_ids = [vocab[token] for token in tokens]
+                except KeyError as exc:
+                    raise ValueError(
+                        f"{split_name} dataset contains token {exc.args[0]!r} "
+                        "that is not in the current tokenizer vocabulary. "
+                        "Regenerate the dataset with the same tokenizer settings "
+                        "used for training."
+                    ) from exc
+
+                if bar[ids_field] != expected_ids:
+                    raise ValueError(
+                        f"{split_name} dataset token IDs do not match the current "
+                        f"tokenizer ({ids_field}, piece {piece['piece_id']!r}, "
+                        f"bar {bar_index}). Regenerate the dataset with the same "
+                        "tokenizer settings used for training."
+                    )
+# end validate_dataset_token_ids
+
 def run_epoch(model: nn.Module, loader: DataLoader, tokenizer,
               device: torch.device, stage: str, mask_ratio: float,
               optimizer=None, scheduler=None, grad_clip: float = 1.0,
@@ -417,9 +462,24 @@ def load_checkpoint(path: Path, model: nn.Module, device: torch.device):
     if rng:
         random.setstate(rng["python"])
         np.random.set_state(rng["numpy"])
-        torch.set_rng_state(rng["torch"].cpu())
-        if torch.cuda.is_available() and rng.get("cuda") is not None:
-            torch.cuda.set_rng_state_all(rng["cuda"])
+
+        def cpu_rng_state(state, name: str) -> torch.Tensor:
+            if not isinstance(state, torch.Tensor) or state.dtype != torch.uint8:
+                state_type = type(state).__name__
+                state_dtype = getattr(state, "dtype", None)
+                raise TypeError(
+                    f"Checkpoint {name} RNG state must be a torch.uint8 tensor; "
+                    f"got {state_type} with dtype {state_dtype}"
+                )
+            return state.detach().to(device="cpu").contiguous()
+
+        torch.set_rng_state(cpu_rng_state(rng["torch"], "CPU"))
+        cuda_rng_states = rng.get("cuda")
+        if torch.cuda.is_available() and cuda_rng_states is not None:
+            torch.cuda.set_rng_state_all([
+                cpu_rng_state(state, f"CUDA device {index}")
+                for index, state in enumerate(cuda_rng_states)
+            ])
     return checkpoint
 # end load_checkpoint
 
@@ -517,6 +577,8 @@ def main():
     if missing_splits:
         raise ValueError(f"DatasetDict is missing required splits: {sorted(missing_splits)}")
 
+    validate_dataset_token_ids(dataset_dict, tokenizer)
+
     for split in required_splits:
         if "caption_embedding" not in dataset_dict[split].column_names:
             raise ValueError(
@@ -599,12 +661,12 @@ def main():
     resume_reached = args.resume is None
 
     for stage, epochs, lr in stages:
-        if epochs == 0:
-            continue
         if not resume_reached:
             if stage != start_stage:
                 continue
             resume_reached = True
+        if epochs == 0:
+            continue
 
         configure_stage(model, stage)
         optimizer = build_optimizer(model, lr, args.weight_decay)
