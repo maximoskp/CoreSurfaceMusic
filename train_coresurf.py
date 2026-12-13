@@ -516,7 +516,7 @@ def parse_args():
     parser.add_argument("--stage2-epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--sequence-length", type=int, default=16)
-    parser.add_argument("--stride", type=int, default=None)
+    parser.add_argument("--stride", type=int, default=8)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--max-caption-length", type=int, default=512,
                         help="Retained for compatibility with the collator; cached embeddings are used")

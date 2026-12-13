@@ -269,34 +269,6 @@ class CoreSurfSequenceDataset(Dataset):
 
             surface_prefix += bar["surface_decoder_core_prefix_ids"]
 
-            # surface_prefix = (
-            #     bar["surface_decoder_core_prefix_ids"]
-            # )
-
-            # if self.use_surface_previous > np.random.rand():
-            #     surface_prefix = (
-            #         [previous_bar_id]
-            #         + previous
-            #         + surface_prefix
-            #     )
-
-            # if self.use_surface_next > np.random.rand():
-            #     surface_prefix = (
-            #         [next_bar_id]
-            #         + next
-            #         + surface_prefix
-            #     )
-
-            # if self.use_surface_try_to_include > 0:
-            #     surface_prefix = (
-            #         [try_to_include_bar_id]
-            #         + select_random_ids(
-            #             bar["surface_decoder_surface_ids"],
-            #             self.use_surface_try_to_include
-            #         )
-            #         + surface_prefix
-            #     )
-
             surface_target = (
                 bar["surface_decoder_surface_ids"]
                 + [surface_eos_id]
@@ -569,8 +541,8 @@ def make_coresurf_dataloaders(
     stride=8,
     num_workers=4,
     max_caption_length=128,
-    use_surface_previous=False,
-    use_surface_next=False,
+    use_surface_previous=0,
+    use_surface_next=0,
     use_surface_try_to_include=0 # percentage between 0 and 1
 ):
 
