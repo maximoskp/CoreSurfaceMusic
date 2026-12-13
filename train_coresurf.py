@@ -27,7 +27,8 @@ Example:
   python train_coresurf.py \
       --dataset-path ./encoded_dataset \
       --output-dir ./runs/coresurf_v1 \
-      --stage1-epochs 30 --stage2-epochs 30 --batch-size 8
+      --stage1-epochs 30 --stage1-batch-size 16 \
+      --stage2-epochs 30 --stage2-batch-size 4
 
 The dataset path must be a Hugging Face DatasetDict saved with save_to_disk()
 and contain train, validation, and test splits. Each piece must contain
@@ -41,7 +42,6 @@ import argparse
 import csv
 import json
 import math
-import os
 import random
 import shutil
 import time
@@ -514,7 +514,8 @@ def parse_args():
 
     parser.add_argument("--stage1-epochs", type=int, default=30)
     parser.add_argument("--stage2-epochs", type=int, default=30)
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--stage1-batch-size", type=int, default=16)
+    parser.add_argument("--stage2-batch-size", type=int, default=4)
     parser.add_argument("--sequence-length", type=int, default=16)
     parser.add_argument("--stride", type=int, default=8)
     parser.add_argument("--num-workers", type=int, default=4)
@@ -599,20 +600,6 @@ def main():
     text_dim = sample_embedding.numel()
     print(f"Using cached caption embeddings from dataset | dimension: {text_dim}")
 
-    loaders = make_coresurf_dataloaders(
-        dataset_dict=dataset_dict,
-        tokenizer=tokenizer,
-        text_tokenizer=None,
-        batch_size=args.batch_size,
-        sequence_length=args.sequence_length,
-        stride=args.stride,
-        num_workers=args.num_workers,
-        max_caption_length=args.max_caption_length,
-        use_surface_previous=args.use_surface_previous,
-        use_surface_next=args.use_surface_next,
-        use_surface_try_to_include=args.use_surface_try_to_include
-    )
-
     model = build_coresurf_model(
         tokenizer,
         text_embedding_dim=text_dim,
@@ -655,18 +642,49 @@ def main():
     last_path = output_dir / "last.pt"
 
     stages = [
-        ("stage1", args.stage1_epochs, args.stage1_lr),
-        ("stage2", args.stage2_epochs, args.stage2_lr),
+        ("stage1", args.stage1_epochs, args.stage1_lr, args.stage1_batch_size),
+        ("stage2", args.stage2_epochs, args.stage2_lr, args.stage2_batch_size),
     ]
     resume_reached = args.resume is None
 
-    for stage, epochs, lr in stages:
+    for stage, epochs, lr, batch_size in stages:
         if not resume_reached:
             if stage != start_stage:
                 continue
             resume_reached = True
         if epochs == 0:
             continue
+
+        stage_best_path = output_dir / f"best_{stage}.pt"
+        best_checkpoint_path = None
+        best_val = math.inf
+        resuming_this_stage = (
+            resume_checkpoint is not None and stage == start_stage
+        )
+        if resuming_this_stage:
+            best_val = float(resume_checkpoint.get("best_val", math.inf))
+            resume_best_path = (
+                Path(args.resume).expanduser().resolve().parent
+                / f"best_{stage}.pt"
+            )
+            if resume_best_path.is_file():
+                if resume_best_path.resolve() != stage_best_path.resolve():
+                    shutil.copy2(resume_best_path, stage_best_path)
+                best_checkpoint_path = stage_best_path
+
+        loaders = make_coresurf_dataloaders(
+            dataset_dict=dataset_dict,
+            tokenizer=tokenizer,
+            text_tokenizer=None,
+            batch_size=batch_size,
+            sequence_length=args.sequence_length,
+            stride=args.stride,
+            num_workers=args.num_workers,
+            max_caption_length=args.max_caption_length,
+            use_surface_previous=args.use_surface_previous,
+            use_surface_next=args.use_surface_next,
+            use_surface_try_to_include=args.use_surface_try_to_include
+        )
 
         configure_stage(model, stage)
         optimizer = build_optimizer(model, lr, args.weight_decay)
@@ -676,9 +694,8 @@ def main():
         total_steps = max(1, epochs * steps_per_epoch)
         scheduler = build_scheduler(optimizer, total_steps, args.warmup_steps)
 
-        stage_start_epoch = start_epoch if (args.resume and stage == start_stage) else 0
-        best_val = math.inf
-        if resume_checkpoint is not None and stage == start_stage:
+        stage_start_epoch = start_epoch if resuming_this_stage else 0
+        if resuming_this_stage:
             if resume_checkpoint.get("optimizer") is not None:
                 optimizer.load_state_dict(resume_checkpoint["optimizer"])
             if scheduler is not None and resume_checkpoint.get("scheduler") is not None:
@@ -735,10 +752,10 @@ def main():
 
             if val_metrics["loss"] < best_val:
                 best_val = val_metrics["loss"]
-                best_path = output_dir / f"best_{stage}.pt"
-                save_checkpoint(best_path, model, optimizer, scheduler,
+                save_checkpoint(stage_best_path, model, optimizer, scheduler,
                                 stage, stage_epoch, global_epoch, best_val, args, tokenizer)
-                print(f"  saved new best checkpoint: {best_path}")
+                best_checkpoint_path = stage_best_path
+                print(f"  saved new best checkpoint: {stage_best_path}")
 
             save_checkpoint(last_path, model, optimizer, scheduler,
                             stage, stage_epoch, global_epoch, best_val, args, tokenizer)
@@ -747,6 +764,14 @@ def main():
         # but create a fresh optimizer/scheduler with the Stage 1.2 trainable set.
         start_epoch = 0
         resume_checkpoint = None
+        if best_checkpoint_path is None:
+            raise RuntimeError(
+                f"No best checkpoint is available for {stage}. "
+                f"Expected a validation improvement or an existing checkpoint at "
+                f"{stage_best_path}."
+            )
+        print(f"  loading best checkpoint: {best_checkpoint_path}")
+        load_checkpoint(best_checkpoint_path, model, device)
 
     # Save a final model-only convenience checkpoint as well as last.pt.
     torch.save({

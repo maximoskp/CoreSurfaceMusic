@@ -1,6 +1,7 @@
 data/
 old/
 runs/
+tmp_MIDIs/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
