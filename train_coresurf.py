@@ -244,7 +244,6 @@ def set_stage_train_eval_modes(model: nn.Module, stage: str) -> None:
         model.surface_decoder.eval()
     else:
         model.core_encoder.eval()
-        model.core_decoder.eval()
 # end set_stage_train_eval_modes
 
 def build_optimizer(model: nn.Module, learning_rate: float,
@@ -335,6 +334,13 @@ def run_epoch(model: nn.Module, loader: DataLoader, tokenizer,
 
     total_loss_weighted = 0.0
     total_tokens = 0
+
+    total_core_loss_weighted = 0.0
+    total_core_tokens = 0
+
+    total_surface_loss_weighted = 0.0
+    total_surface_tokens = 0
+    
     total_batches = 0
     skipped_batches = 0
     start_time = time.time()
@@ -348,40 +354,96 @@ def run_epoch(model: nn.Module, loader: DataLoader, tokenizer,
         generator.manual_seed(seed + epoch * 100003 + step)
 
         if stage == "stage1":
-            prepared, context_masks, target_bars = prepare_stage11_batch(
-                batch, tokenizer, mask_ratio, generator
+            core_batch, core_context_masks, core_targets = (
+                prepare_stage11_batch(
+                    batch, tokenizer, mask_ratio, generator
+                )
             )
-            labels_key = "core_decoder_labels"
             decode_core, decode_surface = True, False
-        else:
-            prepared, context_masks, target_bars = prepare_stage12_batch(
-                batch, tokenizer, mask_ratio, generator
+        elif stage == "stage2":
+            core_batch, core_context_masks, core_targets = (
+                prepare_stage11_batch(
+                    batch, tokenizer, mask_ratio, generator
+                )
             )
-            labels_key = "surface_decoder_labels"
-            decode_core, decode_surface = False, True
 
-        n_tokens = count_supervised_tokens(prepared[labels_key])
-        if n_tokens == 0:
-            skipped_batches += 1
-            continue
+            surface_batch, surface_context_masks, surface_targets = (
+                prepare_stage12_batch(
+                    batch, tokenizer, mask_ratio, generator
+                )
+            )
+            decode_core, decode_surface = True, True
+
+        # n_tokens = count_supervised_tokens(prepared[labels_key])
+        # if n_tokens == 0:
+        #     skipped_batches += 1
+        #     continue
 
         if training:
             optimizer.zero_grad(set_to_none=True)
 
         with torch.set_grad_enabled(training):
             caption_embeddings = get_caption_embeddings(batch, device)
-            with torch.autocast(device_type=device.type, dtype=torch.float16,
-                                enabled=scaler_enabled):
-                output = model(
-                    caption_embeddings=caption_embeddings,
-                    batch=prepared,
-                    decode_core=decode_core,
-                    decode_surface=decode_surface,
-                    core_context_masks=context_masks if stage == "stage1" else None,
-                    surface_context_masks=context_masks if stage == "stage2" else None,
+            with torch.autocast(
+                device_type=device.type,
+                dtype=torch.float16,
+                enabled=scaler_enabled,
+            ):
+
+                if stage == "stage1":
+
+                    output = model(
+                        caption_embeddings=caption_embeddings,
+                        batch=core_batch,
+                        decode_core=True,
+                        decode_surface=False,
+                        core_context_masks=core_context_masks,
+                    )
+
+                    core_loss = output["core_loss"]
+                    surface_loss = None
+
+                    loss = core_loss
+
+                else:
+
+                    # Forward pass A: Core reconstruction
+                    core_output = model(
+                        caption_embeddings=caption_embeddings,
+                        batch=core_batch,
+                        decode_core=True,
+                        decode_surface=False,
+                        core_context_masks=core_context_masks,
+                    )
+
+                    # Forward pass B: Surface reconstruction
+                    surface_output = model(
+                        caption_embeddings=caption_embeddings,
+                        batch=surface_batch,
+                        decode_core=False,
+                        decode_surface=True,
+                        surface_context_masks=surface_context_masks,
+                    )
+
+                    core_loss = core_output["core_loss"]
+                    surface_loss = surface_output["surface_loss"]
+
+                    loss = core_loss + surface_loss
+                # end if stage
+            # end autocast
+
+            n_core_tokens = count_supervised_tokens(
+                core_batch["core_decoder_labels"]
+            )
+
+            if stage == "stage1":
+                n_surface_tokens = 0
+            else:
+                n_surface_tokens = count_supervised_tokens(
+                    surface_batch["surface_decoder_labels"]
                 )
-                loss_key = "core_loss" if stage == "stage1" else "surface_loss"
-                loss = output[loss_key]
+
+            n_tokens = n_core_tokens + n_surface_tokens
 
             if training:
                 if scaler_enabled:
@@ -407,14 +469,75 @@ def run_epoch(model: nn.Module, loader: DataLoader, tokenizer,
         total_tokens += n_tokens
         total_batches += 1
 
+        # Accumulate core loss weighted by the number of supervised core tokens.
+        if n_core_tokens > 0:
+            total_core_loss_weighted += (
+                float(core_loss.detach().item()) * n_core_tokens
+            )
+            total_core_tokens += n_core_tokens
+
+        # Accumulate surface loss independently.
+        if surface_loss is not None and n_surface_tokens > 0:
+            total_surface_loss_weighted += (
+                float(surface_loss.detach().item()) * n_surface_tokens
+            )
+            total_surface_tokens += n_surface_tokens
+
+        total_batches += 1
+
         if training and log_interval > 0 and (step + 1) % log_interval == 0:
-            mean_loss = total_loss_weighted / max(1, total_tokens)
-            print(f"  step {step + 1}/{len(loader)} | token-loss={mean_loss:.5f} | tokens={total_tokens}")
+            mean_core_loss = (
+                total_core_loss_weighted / max(1, total_core_tokens)
+            )
+
+            if total_surface_tokens > 0:
+                mean_surface_loss = (
+                    total_surface_loss_weighted / total_surface_tokens
+                )
+                mean_total_loss = mean_core_loss + mean_surface_loss
+
+                print(
+                    f"  step {step + 1}/{len(loader)}"
+                    f" | core={mean_core_loss:.5f}"
+                    f" | surface={mean_surface_loss:.5f}"
+                    f" | total={mean_total_loss:.5f}"
+                    f" | core_tokens={total_core_tokens:,}"
+                    f" | surface_tokens={total_surface_tokens:,}"
+                )
+            else:
+                print(
+                    f"  step {step + 1}/{len(loader)}"
+                    f" | core={mean_core_loss:.5f}"
+                    f" | surface=N/A"
+                    f" | total={mean_core_loss:.5f}"
+                    f" | core_tokens={total_core_tokens:,}"
+                )
 
     elapsed = time.time() - start_time
+    mean_core_loss = (
+        total_core_loss_weighted / max(1, total_core_tokens)
+    )
+
+    mean_surface_loss = (
+        total_surface_loss_weighted / total_surface_tokens
+        if total_surface_tokens > 0
+        else None
+    )
+
+    # Stage 1 optimizes core reconstruction only.
+    # Stage 2 optimizes the sum of core and surface reconstruction losses.
+    if mean_surface_loss is not None:
+        mean_total_loss = mean_core_loss + mean_surface_loss
+    else:
+        mean_total_loss = mean_core_loss
+
     return {
-        "loss": total_loss_weighted / max(1, total_tokens),
-        "tokens": total_tokens,
+        "loss": mean_total_loss,
+        "core_loss": mean_core_loss,
+        "surface_loss": mean_surface_loss,
+        "tokens": total_core_tokens + total_surface_tokens,
+        "core_tokens": total_core_tokens,
+        "surface_tokens": total_surface_tokens,
         "batches": total_batches,
         "skipped_batches": skipped_batches,
         "seconds": elapsed,
@@ -486,9 +609,31 @@ def load_checkpoint(path: Path, model: nn.Module, device: torch.device):
 def append_metrics(path: Path, row: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     exists = path.exists()
-    fields = ["global_epoch", "stage", "stage_epoch", "train_loss", "val_loss",
-              "train_tokens", "val_tokens", "train_seconds", "val_seconds",
-              "learning_rate"]
+    fields = [
+        "global_epoch",
+        "stage",
+        "stage_epoch",
+
+        "train_loss",
+        "train_core_loss",
+        "train_surface_loss",
+
+        "val_loss",
+        "val_core_loss",
+        "val_surface_loss",
+
+        "train_tokens",
+        "train_core_tokens",
+        "train_surface_tokens",
+
+        "val_tokens",
+        "val_core_tokens",
+        "val_surface_tokens",
+
+        "train_seconds",
+        "val_seconds",
+        "learning_rate",
+    ]
     with path.open("a", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
         if not exists:
@@ -528,7 +673,7 @@ def parse_args():
 
     parser.add_argument("--mask-ratio", type=float, default=0.25)
     parser.add_argument("--stage1-lr", type=float, default=2e-4)
-    parser.add_argument("--stage2-lr", type=float, default=2e-4)
+    parser.add_argument("--stage2-lr", type=float, default=5e-5)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--warmup-steps", type=int, default=500)
     parser.add_argument("--grad-clip", type=float, default=1.0)
@@ -734,10 +879,23 @@ def main():
                 "global_epoch": global_epoch,
                 "stage": stage,
                 "stage_epoch": stage_epoch + 1,
+
                 "train_loss": train_metrics["loss"],
+                "train_core_loss": train_metrics["core_loss"],
+                "train_surface_loss": train_metrics["surface_loss"],
+
                 "val_loss": val_metrics["loss"],
+                "val_core_loss": val_metrics["core_loss"],
+                "val_surface_loss": val_metrics["surface_loss"],
+
                 "train_tokens": train_metrics["tokens"],
+                "train_core_tokens": train_metrics["core_tokens"],
+                "train_surface_tokens": train_metrics["surface_tokens"],
+
                 "val_tokens": val_metrics["tokens"],
+                "val_core_tokens": val_metrics["core_tokens"],
+                "val_surface_tokens": val_metrics["surface_tokens"],
+
                 "train_seconds": round(train_metrics["seconds"], 2),
                 "val_seconds": round(val_metrics["seconds"], 2),
                 "learning_rate": current_lr,
@@ -745,10 +903,33 @@ def main():
             append_metrics(history_path, row)
             write_jsonl(jsonl_path, {**row, "train": train_metrics, "validation": val_metrics})
 
-            print(f"  train loss: {train_metrics['loss']:.5f} "
-                  f"({train_metrics['tokens']:,} target tokens)")
-            print(f"  valid loss: {val_metrics['loss']:.5f} "
-                  f"({val_metrics['tokens']:,} target tokens)")
+            def format_surface_loss(metrics):
+                if metrics["surface_loss"] is None:
+                    return "N/A"
+                return f"{metrics['surface_loss']:.5f}"
+
+
+            print(
+                f"  train | "
+                f"core: {train_metrics['core_loss']:.5f} | "
+                f"surface: {format_surface_loss(train_metrics)} | "
+                f"total: {train_metrics['loss']:.5f}"
+            )
+
+            print(
+                f"  valid | "
+                f"core: {val_metrics['core_loss']:.5f} | "
+                f"surface: {format_surface_loss(val_metrics)} | "
+                f"total: {val_metrics['loss']:.5f}"
+            )
+
+            print(
+                f"  target tokens | "
+                f"train core: {train_metrics['core_tokens']:,}, "
+                f"surface: {train_metrics['surface_tokens']:,} | "
+                f"valid core: {val_metrics['core_tokens']:,}, "
+                f"surface: {val_metrics['surface_tokens']:,}"
+            )
 
             if val_metrics["loss"] < best_val:
                 best_val = val_metrics["loss"]
