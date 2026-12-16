@@ -233,7 +233,9 @@ def prepare_surface_stage_batch(batch, tokenizer, stage, mask_ratio, generator,
                 if bool(targets[b, t]) and original:
                     n_remove = max(1, int(round(len(original) * inpainting_ratio)))
                     n_remove = min(n_remove, len(original))
-                    permutation = torch.randperm(len(original), generator=generator).tolist()
+                    permutation = torch.randperm(
+                        len(original), generator=generator, device=valid.device
+                    ).tolist()
                     remove = set(permutation[:n_remove])
                     kept = [tok for i, tok in enumerate(original) if i not in remove]
                 # Encoder and decoder vocabularies are independently indexed;
@@ -482,10 +484,10 @@ def append_metrics(path, row):
               "train_core_loss", "val_core_loss", "train_surface_loss", "val_surface_loss",
               "train_tokens", "val_tokens", "train_core_tokens", "val_core_tokens",
               "train_surface_tokens", "val_surface_tokens", "train_seconds", "val_seconds", "learning_rate"]
-    exists = path.exists()
+    has_content = path.exists() and path.stat().st_size > 0
     with path.open("a", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
-        if not exists: writer.writeheader()
+        if not has_content: writer.writeheader()
         writer.writerow({k: row.get(k, "") for k in fields})
 
 
@@ -582,7 +584,11 @@ def main():
             raise ValueError(f"Checkpoint has unknown stage {start_stage!r}")
 
     history_path = outdir / "metrics.csv"
+    metrics_jsonl_path = outdir / "metrics.jsonl"
     last_path = outdir / "last.pt"
+    if args.resume is None:
+        history_path.write_text("")
+        metrics_jsonl_path.write_text("")
     resume_reached = args.resume is None
 
     for stage in STAGES:
@@ -644,7 +650,7 @@ def main():
                 "learning_rate": optimizer.param_groups[0]["lr"],
             }
             append_metrics(history_path, row)
-            with (outdir / "metrics.jsonl").open("a") as f:
+            with metrics_jsonl_path.open("a") as f:
                 f.write(json.dumps({**row, "train": train, "validation": valid}, default=str) + "\n")
             print(f"  epoch {stage_epoch+1}/{epochs} | train {train['loss']:.5f} | val {valid['loss']:.5f} | tokens {train['tokens']:,}/{valid['tokens']:,}")
 
