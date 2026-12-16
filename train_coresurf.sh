@@ -1,22 +1,22 @@
 #!/bin/bash
 
 # python train_coresurf.py \
-#       --dataset-path ./data/selection \
-#       --output-dir ./runs/coresurf_v5 \
-#       --stage1-epochs 5 --stage1-batch-size 16 \
-#       --stage2-epochs 3 --stage2-batch-size 2 \
-#       --no-chord-symbols
+#     --dataset-path ./data/selection \
+#     --output-dir ./runs/coresurf_v2 \
+#     --stage1-epochs 2 --stage1-batch-size 16 \
+#     --stage2-epochs 1 --stage2-batch-size 2 \
+#     --stage3-epochs 1 --stage3-batch-size 2 \
+#     --stage4-epochs 1 --stage4-batch-size 2 \
+#     --stage5-epochs 1 --stage5-batch-size 2 \
+#     --no_chord_symbols \
+#     --resume ./runs/coresurf_v2/last.pt
 
 python train_coresurf.py \
-      --dataset-path ./data/selection \
-      --output-dir ./runs/coresurf_v5 \
-      --stage1-epochs 5 --stage1-batch-size 16 \
-      --stage2-epochs 3 --stage2-batch-size 2 \
-      --no-chord-symbols --resume ./runs/coresurf_v5/best_stage1.pt
-
-# python train_coresurf.py \
-#       --dataset-path ./data/selection \
-#       --output-dir ./runs/coresurf_v3 \
-#       --stage1-epochs 15 --stage1-batch-size 16 \
-#       --stage2-epochs 15 --stage2-batch-size 4 \
-#       --no-chord-symbols --resume ./runs/coresurf_v3/best_stage1.pt
+    --dataset-path ./data/selection \
+    --output-dir ./runs/coresurf_v6 \
+    --stage1-epochs 2 --stage1-batch-size 16 \
+    --stage2-epochs 1 --stage2-batch-size 2 \
+    --stage3-epochs 1 --stage3-batch-size 2 \
+    --stage4-epochs 1 --stage4-batch-size 2 \
+    --stage5-epochs 1 --stage5-batch-size 2 \
+    --no-chord-symbols
