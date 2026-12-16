@@ -184,7 +184,8 @@ def build_surface_decoder_batch(batch, tokenizer, stage, target_bars, survivors=
         inputs.append(row_inputs); labels.append(row_labels)
 
     ids, attn, labs = pad_decoder_sequences(inputs, labels, tokenizer.surface_decoder_pad_id)
-    return ids, attn, labs
+    device = batch["surface_ids"].device
+    return ids.to(device), attn.to(device), labs.to(device)
 
 
 def prepare_stage1_batch(batch, tokenizer, mask_ratio, generator):
