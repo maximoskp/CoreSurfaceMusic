@@ -32,6 +32,33 @@ from utils.datasetUtils import make_coresurf_dataloaders
 from utils.tokenizer import build_remi_plus_tokenizer
 from models.coresurf_models import build_coresurf_model
 
+'''
+notes for carolina
+STAGE_BATCH_SIZES = {
+    "stage1": 8,
+    "stage2": 2,
+    "stage3": 2,
+    "stage4": 1,
+    "stage5": 8,
+}
+
+MODEL_CONFIG = {
+    "d_model": 1024,
+    "max_bars": 16,
+    "core_encoder_max_length": 128,
+    "surface_encoder_max_length": 2048,
+    "core_decoder_max_length": 256,
+    "surface_decoder_max_length": 4096,
+    "encoder_layers": 4,
+    "temporal_layers": 6,
+    "decoder_layers": 4,
+    "n_heads": 8,
+    "ff_dim": 2048,
+    "dropout": 0.1,
+}
+
+'''
+
 
 # Fixed diagnostic configuration, matching train_coresurf.sh and the
 # train_coresurf.py defaults unless noted.
